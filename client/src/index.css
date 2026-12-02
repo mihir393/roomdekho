@@ -1,0 +1,28 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html { -webkit-tap-highlight-color: transparent; }
+  body { @apply bg-white text-slate-900; overflow-x: hidden; }
+  :focus-visible { @apply outline-none ring-2 ring-offset-2 ring-brand-500; }
+  .theme-owner :focus-visible { @apply ring-owner-500; }
+  .theme-admin :focus-visible { @apply ring-admin-400; }
+}
+
+@layer components {
+  .container-page { @apply mx-auto w-full max-w-page px-4 sm:px-6 lg:px-8; }
+  .label { @apply mb-1 block text-sm font-medium text-slate-700; }
+  .input {
+    @apply block w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 placeholder:text-slate-400
+      focus:border-slate-500 focus:outline-none focus:ring-2 focus:ring-slate-200 disabled:bg-slate-50;
+  }
+  .input-error { @apply border-red-500 focus:border-red-500 focus:ring-red-100; }
+  .card { @apply rounded-2xl border border-slate-200 bg-white; }
+  .chip { @apply inline-flex items-center gap-1 rounded-full border border-slate-300 px-3 py-1.5 text-sm font-medium text-slate-700 transition hover:border-slate-900; }
+  .chip-active { @apply border-slate-900 bg-slate-900 text-white hover:border-slate-900; }
+}
+
+.leaflet-container { font: inherit; z-index: 0; }
+.no-scrollbar::-webkit-scrollbar { display: none; }
+.no-scrollbar { scrollbar-width: none; }
