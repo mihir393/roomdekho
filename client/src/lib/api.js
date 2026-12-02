@@ -66,39 +66,42 @@ export async function api(path, { method = 'GET', body, params, form, retry = tr
   return data;
 }
 
-/** Uploads one image with progress, using Cloudinary signed uploads or the local dev fallback. */
+/**
+ * Uploads one image with progress. Production: a signed upload URL from the API, then a direct PUT to
+ * Supabase Storage. Development: a multipart POST to the local API.
+ */
 export async function uploadImage(file, onProgress) {
-  const ticket = await api('/owner/uploads/signature', { method: 'POST' });
-  const fd = new FormData();
-  let url;
-  const headers = {};
-  if (ticket.provider === 'cloudinary') {
-    url = ticket.uploadUrl;
-    fd.append('file', file);
-    fd.append('api_key', ticket.apiKey);
-    fd.append('timestamp', ticket.timestamp);
-    fd.append('signature', ticket.signature);
-    fd.append('folder', ticket.folder);
-    fd.append('allowed_formats', ticket.allowed_formats);
-  } else {
-    url = `${BASE.replace(/\/api\/v1$/, '')}${ticket.uploadUrl}`;
-    fd.append('file', file);
-    headers.Authorization = `Bearer ${accessToken}`;
+  const ticket = await api('/owner/uploads/signature', { method: 'POST', body: { contentType: file.type } });
+  const supabase = ticket.provider === 'supabase';
+  if (ticket.maxBytes && file.size > ticket.maxBytes) {
+    throw new ApiError(400, { error: { message: 'Each image must be 5 MB or smaller' } });
   }
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', url);
-    if (ticket.provider !== 'cloudinary') xhr.withCredentials = true;
-    Object.entries(headers).forEach(([k, v]) => xhr.setRequestHeader(k, v));
+    let payload;
+    if (supabase) {
+      xhr.open('PUT', ticket.uploadUrl);
+      xhr.setRequestHeader('Content-Type', ticket.contentType || file.type);
+      xhr.setRequestHeader('x-upsert', 'false');
+      payload = file;
+    } else {
+      xhr.open('POST', `${BASE.replace(/\/api\/v1$/, '')}${ticket.uploadUrl}`);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader('Authorization', `Bearer ${accessToken}`);
+      payload = new FormData();
+      payload.append('file', file);
+    }
     xhr.upload.onprogress = (e) => e.lengthComputable && onProgress?.(Math.round((e.loaded / e.total) * 100));
     xhr.onload = () => {
       let data = {};
       try { data = JSON.parse(xhr.responseText); } catch { /* ignore */ }
-      if (xhr.status >= 200 && xhr.status < 300) {
-        resolve(ticket.provider === 'cloudinary' ? { url: data.secure_url, publicId: data.public_id } : data);
-      } else reject(new ApiError(xhr.status, data.error?.message ? data : { error: { message: data.error?.message || 'Upload failed' } }));
+      if (xhr.status >= 200 && xhr.status < 300) resolve(supabase ? ticket.image : data);
+      else {
+        const message = data.error?.message || (typeof data.error === 'string' ? data.error : null) || data.message || 'Upload failed';
+        reject(new ApiError(xhr.status, { error: { message } }));
+      }
     };
     xhr.onerror = () => reject(new ApiError(0, { error: { message: 'Network error during upload' } }));
-    xhr.send(fd);
+    xhr.send(payload);
   });
 }

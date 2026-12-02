@@ -1,22 +1,20 @@
-import { env } from '../config/env.js';
-
 const cache = new Map();
 const TTL = 24 * 60 * 60 * 1000;
 
 /**
  * Address → coordinates via Nominatim (OpenStreetMap), restricted to India.
- * Results are cached in memory. Returns [] when the service is unreachable.
+ * Cached per isolate. Returns [] when the service is unreachable.
  */
-export async function geocode(query, { limit = 5 } = {}) {
+export async function geocode(cfg, query, { limit = 5 } = {}) {
   const q = String(query || '').trim();
-  if (!q || env.isTest) return [];
+  if (!q || cfg.isTest) return [];
   const key = `${q.toLowerCase()}|${limit}`;
   const hit = cache.get(key);
   if (hit && hit.expires > Date.now()) return hit.value;
   try {
-    const url = new URL('/search', env.nominatimUrl);
+    const url = new URL('/search', cfg.nominatimUrl);
     url.search = new URLSearchParams({ q, format: 'jsonv2', countrycodes: 'in', addressdetails: '1', limit: String(limit) }).toString();
-    const res = await fetch(url, { headers: { 'User-Agent': env.nominatimUserAgent, Accept: 'application/json' }, signal: AbortSignal.timeout(6000) });
+    const res = await fetch(url, { headers: { 'User-Agent': cfg.nominatimUserAgent, Accept: 'application/json' }, signal: AbortSignal.timeout(6000) });
     if (!res.ok) return [];
     const data = await res.json();
     const value = data.map((r) => ({
@@ -28,6 +26,7 @@ export async function geocode(query, { limit = 5 } = {}) {
       state: r.address?.state || '',
       pincode: r.address?.postcode || '',
     }));
+    if (cache.size > 500) cache.clear();
     cache.set(key, { value, expires: Date.now() + TTL });
     return value;
   } catch {

@@ -5,3 +5,5 @@ server/uploads/*
 !server/uploads/.gitkeep
 coverage
 *.log
+.dev.vars
+.wrangler

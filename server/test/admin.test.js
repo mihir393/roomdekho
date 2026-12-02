@@ -1,7 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
-import { startDb, stopDb, clearDb, api, makeUser, makeProperty, login, auth } from './helpers.js';
-import { ActivityLog, OwnerProfile, Property, User } from '../src/models/index.js';
-import { seedAdmin } from '../scripts/seedAdmin.js';
+import { startDb, stopDb, clearDb, api, makeUser, makeProperty, login, auth, sql, seedAdmin } from './helpers.js';
 
 beforeAll(startDb);
 afterAll(stopDb);
@@ -19,38 +17,38 @@ describe('admin moderation', () => {
     const o2 = await makeUser('owner', { ownerStatus: 'pending' });
     const queue = await api().get('/api/v1/admin/owners?status=pending').set(auth(t));
     expect(queue.body.items).toHaveLength(2);
-    expect((await api().patch(`/api/v1/admin/owners/${o2.user._id}/verify`).set(auth(t)).send({ decision: 'reject' })).status).toBe(400);
-    await api().patch(`/api/v1/admin/owners/${o1.user._id}/verify`).set(auth(t)).send({ decision: 'approve' });
-    await api().patch(`/api/v1/admin/owners/${o2.user._id}/verify`).set(auth(t)).send({ decision: 'reject', reason: 'Documents unclear' });
-    expect((await OwnerProfile.findOne({ userId: o1.user._id })).verificationStatus).toBe('approved');
-    const p2 = await OwnerProfile.findOne({ userId: o2.user._id });
-    expect(p2.verificationStatus).toBe('rejected');
-    expect(p2.rejectionReason).toBe('Documents unclear');
-    const actions = (await ActivityLog.find()).map((a) => a.action);
+    expect((await api().patch(`/api/v1/admin/owners/${o2.user.id}/verify`).set(auth(t)).send({ decision: 'reject' })).status).toBe(400);
+    await api().patch(`/api/v1/admin/owners/${o1.user.id}/verify`).set(auth(t)).send({ decision: 'approve' });
+    await api().patch(`/api/v1/admin/owners/${o2.user.id}/verify`).set(auth(t)).send({ decision: 'reject', reason: 'Documents unclear' });
+    expect((await sql`select * from owner_profiles where user_id = ${o1.user.id}`)[0].verification_status).toBe('approved');
+    const [p2] = await sql`select * from owner_profiles where user_id = ${o2.user.id}`;
+    expect(p2.verification_status).toBe('rejected');
+    expect(p2.rejection_reason).toBe('Documents unclear');
+    const actions = (await sql`select action from activity_logs`).map((a) => a.action);
     expect(actions).toEqual(expect.arrayContaining(['owner.approved', 'owner.rejected']));
   });
 
   it('verifies, removes and restores properties, suspends users and resolves reports, all logged', async () => {
     const t = await adminToken();
     const o = await makeUser('owner');
-    const { property } = await makeProperty(o.user._id, { verificationStatus: 'pending' });
-    expect((await api().patch(`/api/v1/admin/properties/${property._id}/verify`).set(auth(t)).send({ decision: 'approve' })).status).toBe(200);
+    const { property } = await makeProperty(o.user.id, { verification_status: 'pending' });
+    expect((await api().patch(`/api/v1/admin/properties/${property.id}/verify`).set(auth(t)).send({ decision: 'approve' })).status).toBe(200);
     expect((await api().get(`/api/v1/properties/${property.slug}`)).status).toBe(200);
 
-    const rep = await api().post('/api/v1/reports').send({ propertyId: String(property._id), reason: 'wrong_price', details: '<b>Price</b> is wrong' });
+    const rep = await api().post('/api/v1/reports').send({ propertyId: property.id, reason: 'wrong_price', details: '<b>Price</b> is wrong' });
     expect(rep.status).toBe(201);
     const reports = await api().get('/api/v1/admin/reports').set(auth(t));
     expect(reports.body.items[0].details).toBe('Price is wrong');
 
-    expect((await api().patch(`/api/v1/admin/properties/${property._id}/remove`).set(auth(t)).send({ remove: true })).status).toBe(400);
-    await api().patch(`/api/v1/admin/properties/${property._id}/remove`).set(auth(t)).send({ remove: true, reason: 'Fake photos' });
+    expect((await api().patch(`/api/v1/admin/properties/${property.id}/remove`).set(auth(t)).send({ remove: true })).status).toBe(400);
+    await api().patch(`/api/v1/admin/properties/${property.id}/remove`).set(auth(t)).send({ remove: true, reason: 'Fake photos' });
     expect((await api().get(`/api/v1/properties/${property.slug}`)).status).toBe(404);
-    await api().patch(`/api/v1/admin/properties/${property._id}/remove`).set(auth(t)).send({ remove: false });
-    expect((await Property.findById(property._id)).isRemoved).toBe(false);
+    await api().patch(`/api/v1/admin/properties/${property.id}/remove`).set(auth(t)).send({ remove: false });
+    expect((await sql`select * from properties where id = ${property.id}`)[0].is_removed).toBe(false);
 
     await api().patch(`/api/v1/admin/reports/${reports.body.items[0]._id}`).set(auth(t)).send({ status: 'action_taken', adminNote: 'Price fixed' });
-    await api().patch(`/api/v1/admin/users/${o.user._id}/status`).set(auth(t)).send({ status: 'suspended' });
-    expect((await User.findById(o.user._id)).status).toBe('suspended');
+    await api().patch(`/api/v1/admin/users/${o.user.id}/status`).set(auth(t)).send({ status: 'suspended' });
+    expect((await sql`select status from users where id = ${o.user.id}`)[0].status).toBe('suspended');
     expect((await api().get(`/api/v1/properties/${property.slug}`)).status).toBe(404);
 
     const log = await api().get('/api/v1/admin/activity').set(auth(t));
@@ -64,8 +62,8 @@ describe('admin moderation', () => {
     const t = await adminToken();
     const o = await makeUser('owner');
     await makeUser('seeker');
-    await makeProperty(o.user._id);
-    await makeProperty(o.user._id, { isPublished: false });
+    await makeProperty(o.user.id);
+    await makeProperty(o.user.id, { is_published: false });
     const res = await api().get('/api/v1/admin/stats').set(auth(t));
     expect(res.body.seekers).toBe(1);
     expect(res.body.owners.approved).toBe(1);
@@ -81,8 +79,8 @@ describe('admin moderation', () => {
     const res = await api().post('/api/v1/admin/admins').set(auth(t)).send({ name: 'Second Admin', email: 'two@test.dev', password: 'Admin12345' });
     expect(res.status).toBe(201);
     expect(res.body.user.role).toBe('admin');
-    const me = await User.findOne({ email: 'admin@test.dev' });
-    expect((await api().patch(`/api/v1/admin/users/${me._id}/status`).set(auth(t)).send({ status: 'suspended' })).status).toBe(400);
+    const [me] = await sql`select id from users where email = 'admin@test.dev'`;
+    expect((await api().patch(`/api/v1/admin/users/${me.id}/status`).set(auth(t)).send({ status: 'suspended' })).status).toBe(400);
   });
 
   it('never leaks password hashes in admin user lists', async () => {
@@ -94,7 +92,7 @@ describe('admin moderation', () => {
 });
 
 describe('security middleware', () => {
-  it('blocks NoSQL operator injection in login', async () => {
+  it('rejects operator-style objects in login', async () => {
     await makeUser('seeker');
     const res = await api().post('/api/v1/auth/login').send({ email: { $gt: '' }, password: { $gt: '' } });
     expect(res.status).toBe(400);

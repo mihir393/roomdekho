@@ -1,72 +1,90 @@
-import express from 'express';
-import helmet from 'helmet';
-import cors from 'cors';
-import cookieParser from 'cookie-parser';
-import morgan from 'morgan';
-import mongoSanitize from 'express-mongo-sanitize';
-import path from 'node:path';
-import fs from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { env } from './config/env.js';
-import authRoutes from './routes/auth.routes.js';
-import publicRoutes from './routes/public.routes.js';
-import ownerRoutes from './routes/owner.routes.js';
-import adminRoutes from './routes/admin.routes.js';
-import seekerRoutes from './routes/seeker.routes.js';
-import { errorHandler, notFoundHandler } from './middleware/error.js';
-import { UPLOAD_DIR } from './services/uploads.js';
+import { Hono } from 'hono';
+import { cors } from 'hono/cors';
+import { secureHeaders } from 'hono/secure-headers';
+import { bodyLimit } from 'hono/body-limit';
+import { ZodError } from 'zod';
+import { AppError } from './lib/errors.js';
+import { zodToFields } from './lib/validate.js';
+import { loadConfig } from './lib/config.js';
+import { context } from './middleware/core.js';
+import authRoutes from './routes/auth.js';
+import publicRoutes from './routes/public.js';
+import ownerRoutes from './routes/owner.js';
+import adminRoutes from './routes/admin.js';
+import seekerRoutes from './routes/seeker.js';
 
-export function createApp() {
-  const app = express();
-  if (env.trustProxy) app.set('trust proxy', Number.isNaN(Number(env.trustProxy)) ? env.trustProxy : Number(env.trustProxy));
-  app.disable('x-powered-by');
-
-  app.use(helmet({
-    crossOriginResourcePolicy: { policy: 'cross-origin' },
-    contentSecurityPolicy: {
-      directives: {
-        defaultSrc: ["'self'"],
-        imgSrc: ["'self'", 'data:', 'blob:', 'https://res.cloudinary.com', 'https://*.tile.openstreetmap.org', 'https://images.unsplash.com', 'https://unpkg.com'],
-        connectSrc: ["'self'", 'https://api.cloudinary.com'],
-        styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
-        fontSrc: ["'self'", 'https://fonts.gstatic.com'],
-        scriptSrc: ["'self'"],
-        frameAncestors: ["'none'"],
-      },
-    },
-  }));
-  app.use(cors({
-    origin(origin, cb) {
-      if (!origin || env.corsOrigins.includes(origin) || origin === env.publicServerUrl) return cb(null, true);
-      return cb(null, false);
-    },
-    credentials: true,
-  }));
-  app.use(express.json({ limit: '200kb' }));
-  app.use(cookieParser());
-  app.use(mongoSanitize());
-  if (!env.isTest) app.use(morgan(env.isProd ? 'combined' : 'dev'));
-
-  app.get('/api/v1/health', (_req, res) => res.json({ ok: true }));
-  app.use('/uploads', express.static(UPLOAD_DIR, { maxAge: '7d', fallthrough: false }));
-
-  const api = express.Router();
-  api.use('/auth', authRoutes);
-  api.use('/admin', adminRoutes);
-  api.use('/owner', ownerRoutes);
-  api.use('/me', seekerRoutes);
-  api.use('/', publicRoutes);
-  app.use('/api/v1', api);
-  app.use('/api', notFoundHandler);
-
-  // In production the API can also serve the built client (single-service deploy).
-  const clientDist = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../client/dist');
-  if (env.isProd && fs.existsSync(clientDist)) {
-    app.use(express.static(clientDist, { index: false, maxAge: '1h' }));
-    app.get('*', (_req, res) => res.sendFile(path.join(clientDist, 'index.html')));
+/** Postgres error codes that map to client errors. */
+function pgError(err) {
+  switch (err?.code) {
+    case '22P02': return new AppError(404, 'NOT_FOUND', 'Not found'); // invalid uuid
+    case '23505': return new AppError(409, 'CONFLICT', 'That value is already in use');
+    case '23514': case '23502': case '22001': return new AppError(400, 'VALIDATION_ERROR', 'Invalid data');
+    default: return null;
   }
+}
 
-  app.use(notFoundHandler);
-  app.use(errorHandler);
+/**
+ * Builds the API. The same app runs on Cloudflare Pages Functions (functions/api/[[route]].js)
+ * and in Node for development and tests (src/node.js).
+ * options.localStore: { save(rel, bytes), remove(rel) } for dev uploads on disk (Node only).
+ */
+export function createApp(options = {}) {
+  const app = new Hono();
+
+  app.use('/api/*', async (c, next) => {
+    if (options.localStore) c.set('localStore', options.localStore);
+    if (options.remoteAddr) c.set('remoteAddr', options.remoteAddr(c));
+    await next();
+  });
+  app.use('/api/*', secureHeaders({ crossOriginResourcePolicy: 'cross-origin' }));
+  app.use('/api/*', async (c, next) => {
+    const cfg = loadConfig({ ...(typeof process !== 'undefined' ? process.env : {}), ...(c.env || {}) });
+    return cors({
+      origin: (origin) => (cfg.corsOrigins.includes(origin) || origin === cfg.siteUrl ? origin : null),
+      credentials: true,
+      allowHeaders: ['Content-Type', 'Authorization'],
+      allowMethods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
+      maxAge: 600,
+    })(c, next);
+  });
+  app.use('/api/*', bodyLimit({
+    maxSize: 6 * 1024 * 1024, // uploads; JSON bodies are checked below
+    onError: (c) => c.json({ error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request is too large' } }, 413),
+  }));
+  app.use('/api/*', async (c, next) => {
+    const len = Number(c.req.header('content-length') || 0);
+    if ((c.req.header('content-type') || '').includes('application/json') && len > 200 * 1024) {
+      return c.json({ error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request is too large' } }, 413);
+    }
+    await next();
+  });
+
+  app.get('/api/v1/health', (c) => c.json({ ok: true }));
+
+  const api = new Hono();
+  api.use('*', context);
+  api.route('/auth', authRoutes);
+  api.route('/admin', adminRoutes);
+  api.route('/owner', ownerRoutes);
+  api.route('/me', seekerRoutes);
+  api.route('/', publicRoutes);
+  app.route('/api/v1', api);
+
+  app.notFound((c) => c.json({ error: { code: 'NOT_FOUND', message: `Route ${c.req.method} ${c.req.path} not found` } }, 404));
+
+  app.onError((err, c) => {
+    const e = err instanceof AppError ? err : pgError(err);
+    if (e) {
+      return c.json({ error: { code: e.code, message: e.message, ...(e.fields && { fields: e.fields }) } }, e.status);
+    }
+    if (err instanceof ZodError) {
+      return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid request', fields: zodToFields(err) } }, 400);
+    }
+    if (typeof process === 'undefined' || process.env.NODE_ENV !== 'test') console.error(err);
+    return c.json({ error: { code: 'INTERNAL', message: 'Something went wrong. Please try again.' } }, 500);
+  });
+
   return app;
 }
+
+export default createApp;

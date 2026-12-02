@@ -1,6 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
-import { startDb, stopDb, clearDb, api, makeUser, makeProperty, isoDate } from './helpers.js';
-import { User, OwnerProfile, Property, RoomType, Inquiry } from '../src/models/index.js';
+import { startDb, stopDb, clearDb, api, makeUser, makeProperty, isoDate, sql } from './helpers.js';
 
 beforeAll(startDb);
 afterAll(stopDb);
@@ -20,18 +19,18 @@ async function visible(slug) {
 describe('public visibility rule', () => {
   it('shows an approved, published property of an active, approved owner', async () => {
     const o = await makeUser('owner');
-    const { property } = await makeProperty(o.user._id);
+    const { property } = await makeProperty(o.user.id);
     expect(await visible(property.slug)).toBe(true);
   });
 
   it.each([
-    ['unapproved property', { verificationStatus: 'pending' }],
-    ['rejected property', { verificationStatus: 'rejected' }],
-    ['unpublished property', { isPublished: false }],
-    ['removed property', { isRemoved: true }],
+    ['unapproved property', { verification_status: 'pending' }],
+    ['rejected property', { verification_status: 'rejected' }],
+    ['unpublished property', { is_published: false }],
+    ['removed property', { is_removed: true }],
   ])('hides an %s (list, featured and direct link)', async (_label, overrides) => {
     const o = await makeUser('owner');
-    const { property } = await makeProperty(o.user._id, overrides);
+    const { property } = await makeProperty(o.user.id, overrides);
     expect(await visible(property.slug)).toBe(false);
     const res = await api().get(`/api/v1/properties/${property.slug}`);
     expect(res.status).toBe(404);
@@ -39,25 +38,25 @@ describe('public visibility rule', () => {
 
   it('hides listings of a suspended owner', async () => {
     const o = await makeUser('owner');
-    const { property } = await makeProperty(o.user._id);
-    await User.updateOne({ _id: o.user._id }, { status: 'suspended' });
+    const { property } = await makeProperty(o.user.id);
+    await sql`update users set status = 'suspended' where id = ${o.user.id}`;
     expect(await visible(property.slug)).toBe(false);
   });
 
   it.each(['pending', 'rejected'])('hides listings of a %s owner', async (ownerStatus) => {
     const o = await makeUser('owner');
-    const { property } = await makeProperty(o.user._id);
-    await OwnerProfile.updateOne({ userId: o.user._id }, { verificationStatus: ownerStatus });
+    const { property } = await makeProperty(o.user.id);
+    await sql`update owner_profiles set verification_status = ${ownerStatus} where user_id = ${o.user.id}`;
     expect(await visible(property.slug)).toBe(false);
   });
 
   it('never exposes the raw WhatsApp number, owner id or moderation fields on the detail page', async () => {
     const o = await makeUser('owner');
-    const { property } = await makeProperty(o.user._id);
+    const { property } = await makeProperty(o.user.id);
     const res = await api().get(`/api/v1/properties/${property.slug}`);
     const body = JSON.stringify(res.body);
     expect(body).not.toContain('9876543210');
-    expect(body).not.toContain(String(o.user._id));
+    expect(body).not.toContain(o.user.id);
     expect(res.body.property).not.toHaveProperty('rejectionReason');
     expect(res.body.property.owner.verified).toBe(true);
     expect(Buffer.from(res.body.property.contactToken, 'base64').toString()).toBe('919876543210');
@@ -65,10 +64,10 @@ describe('public visibility rule', () => {
 
   it('inquiries and reports are refused for hidden listings', async () => {
     const o = await makeUser('owner');
-    const { property, room } = await makeProperty(o.user._id, { isPublished: false });
-    const inq = await api().post('/api/v1/inquiries').send({ propertyId: String(property._id), roomTypeId: String(room._id), moveInDate: isoDate(1), durationMonths: 1 });
+    const { property, room } = await makeProperty(o.user.id, { is_published: false });
+    const inq = await api().post('/api/v1/inquiries').send({ propertyId: property.id, roomTypeId: room.id, moveInDate: isoDate(1), durationMonths: 1 });
     expect(inq.status).toBe(404);
-    const rep = await api().post('/api/v1/reports').send({ propertyId: String(property._id), reason: 'fake_listing' });
+    const rep = await api().post('/api/v1/reports').send({ propertyId: property.id, reason: 'fake_listing' });
     expect(rep.status).toBe(404);
   });
 });
@@ -76,9 +75,9 @@ describe('public visibility rule', () => {
 describe('search and filters', () => {
   it('filters by rent (lowest active room), room type, gender, amenities and duration, and sorts by price', async () => {
     const o = await makeUser('owner');
-    const { property: cheap } = await makeProperty(o.user._id, { genderPreference: 'boys', amenities: ['wifi', 'food'] }, { rentPerMonth: 4000, category: 'triple', minDurationMonths: 1 });
-    const { property: mid } = await makeProperty(o.user._id, { genderPreference: 'girls', amenities: ['wifi'] }, { rentPerMonth: 7000, category: 'double', minDurationMonths: 6 });
-    const { property: pricey } = await makeProperty(o.user._id, { genderPreference: 'co-living', amenities: ['ac', 'gym'] }, { rentPerMonth: 15000, category: 'private', minDurationMonths: 3 });
+    const { property: cheap } = await makeProperty(o.user.id, { gender_preference: 'boys', amenities: ['wifi', 'food'] }, { rent_per_month: 4000, category: 'triple', min_duration_months: 1 });
+    const { property: mid } = await makeProperty(o.user.id, { gender_preference: 'girls', amenities: ['wifi'] }, { rent_per_month: 7000, category: 'double', min_duration_months: 6 });
+    const { property: pricey } = await makeProperty(o.user.id, { gender_preference: 'co-living', amenities: ['ac', 'gym'] }, { rent_per_month: 15000, category: 'private', min_duration_months: 3 });
     const q = async (qs) => (await api().get(`/api/v1/properties?${qs}`)).body.items.map((p) => p.slug);
 
     expect(await q('minRent=5000&maxRent=10000')).toEqual([mid.slug]);
@@ -94,8 +93,8 @@ describe('search and filters', () => {
 
   it('supports text search, pagination and distance when a location is given', async () => {
     const o = await makeUser('owner');
-    await makeProperty(o.user._id, { name: 'Sunrise Boys PG' });
-    await makeProperty(o.user._id, { name: 'Far Away PG', location: { type: 'Point', coordinates: [77.6245, 12.9352] } });
+    await makeProperty(o.user.id, { name: 'Sunrise Boys PG' });
+    await makeProperty(o.user.id, { name: 'Far Away PG', lat: 12.9352, lng: 77.6245 });
     const text = await api().get('/api/v1/properties?q=sunrise');
     expect(text.body.items.map((p) => p.name)).toEqual(['Sunrise Boys PG']);
     const page = await api().get('/api/v1/properties?limit=1&page=2&sort=newest');
@@ -116,24 +115,24 @@ describe('search and filters', () => {
 describe('inquiries', () => {
   it('logs an inquiry with a server-side estimate snapshot and never changes availability', async () => {
     const o = await makeUser('owner');
-    const { property, room } = await makeProperty(o.user._id, {
-      additionalCharges: [{ label: 'Electricity', amount: 500, frequency: 'monthly' }, { label: 'Kit', amount: 1000, frequency: 'one_time' }],
+    const { property, room } = await makeProperty(o.user.id, {
+      additional_charges: [{ label: 'Electricity', amount: 500, frequency: 'monthly' }, { label: 'Kit', amount: 1000, frequency: 'one_time' }],
     });
     const res = await api().post('/api/v1/inquiries').send({
-      propertyId: String(property._id), roomTypeId: String(room._id), moveInDate: isoDate(7), durationMonths: 6,
+      propertyId: property.id, roomTypeId: room.id, moveInDate: isoDate(7), durationMonths: 6,
       estimatedTotal: 1, // ignored: the server computes it
     });
     expect(res.status).toBe(201);
     expect(res.body.inquiry.estimatedTotal).toBe(5500 * 6 + 500 * 6 + 1000 + 5500);
-    expect((await RoomType.findById(room._id)).availableBeds).toBe(2);
-    expect((await Property.findById(property._id)).inquiryCount).toBe(1);
-    expect(await Inquiry.countDocuments()).toBe(1);
+    expect((await sql`select * from room_types where id = ${room.id}`)[0].available_beds).toBe(2);
+    expect((await sql`select * from properties where id = ${property.id}`)[0].inquiry_count).toBe(1);
+    expect((await sql`select count(*)::int as n from inquiries`)[0].n).toBe(1);
   });
 
   it('validates duration against the minimum stay and the move-in window', async () => {
     const o = await makeUser('owner');
-    const { property, room } = await makeProperty(o.user._id, {}, { minDurationMonths: 6 });
-    const base = { propertyId: String(property._id), roomTypeId: String(room._id) };
+    const { property, room } = await makeProperty(o.user.id, {}, { min_duration_months: 6 });
+    const base = { propertyId: property.id, roomTypeId: room.id };
     expect((await api().post('/api/v1/inquiries').send({ ...base, moveInDate: isoDate(1), durationMonths: 3 })).status).toBe(400);
     expect((await api().post('/api/v1/inquiries').send({ ...base, moveInDate: isoDate(1), durationMonths: 4 })).status).toBe(400);
     expect((await api().post('/api/v1/inquiries').send({ ...base, moveInDate: isoDate(-5), durationMonths: 6 })).status).toBe(400);
@@ -143,16 +142,16 @@ describe('inquiries', () => {
 
   it('marks inquiries for full rooms as waitlist', async () => {
     const o = await makeUser('owner');
-    const { property, room } = await makeProperty(o.user._id, {}, { availableBeds: 0 });
-    const res = await api().post('/api/v1/inquiries').send({ propertyId: String(property._id), roomTypeId: String(room._id), moveInDate: isoDate(1), durationMonths: 1 });
+    const { property, room } = await makeProperty(o.user.id, {}, { available_beds: 0 });
+    const res = await api().post('/api/v1/inquiries').send({ propertyId: property.id, roomTypeId: room.id, moveInDate: isoDate(1), durationMonths: 1 });
     expect(res.body.inquiry.waitlist).toBe(true);
   });
 
   it('owner availability changes show publicly at once', async () => {
     const o = await makeUser('owner');
-    const { property, room } = await makeProperty(o.user._id);
+    const { property, room } = await makeProperty(o.user.id);
     const { login, auth } = await import('./helpers.js');
-    await api().patch(`/api/v1/owner/rooms/${room._id}/availability`).set(auth(await login(o.email))).send({ availableBeds: 0 });
+    await api().patch(`/api/v1/owner/rooms/${room.id}/availability`).set(auth(await login(o.email))).send({ availableBeds: 0 });
     const detail = await api().get(`/api/v1/properties/${property.slug}`);
     expect(detail.body.rooms[0].availableBeds).toBe(0);
   });

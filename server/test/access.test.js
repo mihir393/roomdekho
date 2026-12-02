@@ -1,6 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
-import { startDb, stopDb, clearDb, api, makeUser, makeProperty, login, auth } from './helpers.js';
-import { Property, RoomType } from '../src/models/index.js';
+import { startDb, stopDb, clearDb, api, makeUser, makeProperty, login, auth, sql } from './helpers.js';
 
 beforeAll(startDb);
 afterAll(stopDb);
@@ -17,18 +16,18 @@ describe('owner data isolation', () => {
   it('an owner cannot read, edit, publish or delete another owner\'s property (404, not 403)', async () => {
     const a = await makeUser('owner');
     const b = await makeUser('owner');
-    const { property, room } = await makeProperty(a.user._id);
+    const { property, room } = await makeProperty(a.user.id);
     const tokenB = await login(b.email);
-    const id = property._id;
+    const id = property.id;
     const calls = [
       api().get(`/api/v1/owner/properties/${id}`),
       api().patch(`/api/v1/owner/properties/${id}`).send({ name: 'Hijacked PG' }),
       api().patch(`/api/v1/owner/properties/${id}/publish`).send({ isPublished: false }),
       api().delete(`/api/v1/owner/properties/${id}`),
       api().post(`/api/v1/owner/properties/${id}/rooms`).send({ category: 'single', title: 'Extra room', rentPerMonth: 5000, totalBeds: 1, availableBeds: 1 }),
-      api().patch(`/api/v1/owner/rooms/${room._id}`).send({ rentPerMonth: 600 }),
-      api().patch(`/api/v1/owner/rooms/${room._id}/availability`).send({ availableBeds: 0 }),
-      api().delete(`/api/v1/owner/rooms/${room._id}`),
+      api().patch(`/api/v1/owner/rooms/${room.id}`).send({ rentPerMonth: 600 }),
+      api().patch(`/api/v1/owner/rooms/${room.id}/availability`).send({ availableBeds: 0 }),
+      api().delete(`/api/v1/owner/rooms/${room.id}`),
     ];
     for (const call of calls) {
       const res = await call.set(auth(tokenB));
@@ -36,17 +35,17 @@ describe('owner data isolation', () => {
     }
     const list = await api().get('/api/v1/owner/properties').set(auth(tokenB));
     expect(list.body.items).toHaveLength(0);
-    const fresh = await Property.findById(id);
+    const fresh = (await sql`select * from properties where id = ${id}`)[0];
     expect(fresh.name).toBe(property.name);
-    expect((await RoomType.findById(room._id)).availableBeds).toBe(2);
+    expect((await sql`select * from room_types where id = ${room.id}`)[0].available_beds).toBe(2);
   });
 
   it('an owner only sees inquiries for their own properties', async () => {
     const a = await makeUser('owner');
     const b = await makeUser('owner');
-    const { property, room } = await makeProperty(a.user._id);
+    const { property, room } = await makeProperty(a.user.id);
     const { isoDate } = await import('./helpers.js');
-    await api().post('/api/v1/inquiries').send({ propertyId: String(property._id), roomTypeId: String(room._id), moveInDate: isoDate(3), durationMonths: 3 });
+    await api().post('/api/v1/inquiries').send({ propertyId: property.id, roomTypeId: room.id, moveInDate: isoDate(3), durationMonths: 3 });
     const mine = await api().get('/api/v1/owner/inquiries').set(auth(await login(a.email)));
     const theirs = await api().get('/api/v1/owner/inquiries').set(auth(await login(b.email)));
     expect(mine.body.items).toHaveLength(1);
@@ -79,7 +78,7 @@ describe('owner approval gate', () => {
     expect(create.status).toBe(201);
     expect(create.body.property.status).toBe('draft');
     expect(create.body.property.slug).toMatch(/^lakeview-pg/);
-    const id = create.body.property._id;
+    const id = create.body.property.id;
     const noPhotos = await api().post(`/api/v1/owner/properties/${id}/submit`).set(auth(token));
     expect(noPhotos.status).toBe(400);
   });
@@ -88,7 +87,7 @@ describe('owner approval gate', () => {
     const o = await makeUser('owner');
     const token = await login(o.email);
     const res = await api().post('/api/v1/owner/properties').set(auth(token)).send({
-      ...validProperty, images: [{ url: 'https://evil.example/x.jpg', publicId: 'roomdekho/owners/someoneelse/x' }],
+      ...validProperty, images: [{ url: 'https://evil.example/x.jpg', publicId: 'owners/someoneelse/x' }],
     });
     expect(res.status).toBe(400);
     expect(res.body.error.fields.images).toBeTruthy();
@@ -96,9 +95,9 @@ describe('owner approval gate', () => {
 
   it('validates room rent and bed counts on the server', async () => {
     const o = await makeUser('owner');
-    const { property } = await makeProperty(o.user._id);
+    const { property } = await makeProperty(o.user.id);
     const token = await login(o.email);
-    const bad = await api().post(`/api/v1/owner/properties/${property._id}/rooms`).set(auth(token))
+    const bad = await api().post(`/api/v1/owner/properties/${property.id}/rooms`).set(auth(token))
       .send({ category: 'single', title: 'Cheap', rentPerMonth: 100, totalBeds: 2, availableBeds: 3 });
     expect(bad.status).toBe(400);
     expect(bad.body.error.fields).toHaveProperty('rentPerMonth');
@@ -109,17 +108,17 @@ describe('owner approval gate', () => {
 describe('material edits', () => {
   it('re-queues an approved property for review on material edits only', async () => {
     const o = await makeUser('owner');
-    const { property, room } = await makeProperty(o.user._id);
+    const { property, room } = await makeProperty(o.user.id);
     const token = await login(o.email);
     // Rent and availability edits do not need re-approval.
-    await api().patch(`/api/v1/owner/rooms/${room._id}`).set(auth(token)).send({ rentPerMonth: 6000, securityDeposit: 1000 });
-    await api().patch(`/api/v1/owner/rooms/${room._id}/availability`).set(auth(token)).send({ availableBeds: 1 });
-    await api().patch(`/api/v1/owner/properties/${property._id}`).set(auth(token)).send({ amenities: ['wifi', 'ac'] });
-    expect((await Property.findById(property._id)).verificationStatus).toBe('approved');
+    await api().patch(`/api/v1/owner/rooms/${room.id}`).set(auth(token)).send({ rentPerMonth: 6000, securityDeposit: 1000 });
+    await api().patch(`/api/v1/owner/rooms/${room.id}/availability`).set(auth(token)).send({ availableBeds: 1 });
+    await api().patch(`/api/v1/owner/properties/${property.id}`).set(auth(token)).send({ amenities: ['wifi', 'ac'] });
+    expect((await sql`select * from properties where id = ${property.id}`)[0].verification_status).toBe('approved');
     // A name change does.
-    const res = await api().patch(`/api/v1/owner/properties/${property._id}`).set(auth(token)).send({ name: 'Renamed PG' });
+    const res = await api().patch(`/api/v1/owner/properties/${property.id}`).set(auth(token)).send({ name: 'Renamed PG' });
     expect(res.body.reverification).toBe(true);
-    expect((await Property.findById(property._id)).verificationStatus).toBe('pending');
+    expect((await sql`select * from properties where id = ${property.id}`)[0].verification_status).toBe('pending');
   });
 });
 

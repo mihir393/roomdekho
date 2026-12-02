@@ -13,33 +13,37 @@ Booking is not processed on the platform. A seeker picks a room, sees the full e
 ## Tech stack
 
 - **Client:** React 18 (Vite), React Router, Tailwind CSS, TanStack Query, React Hook Form + Zod, Leaflet + OpenStreetMap (behind a map adapter)
-- **Server:** Node.js + Express REST API under `/api/v1`, MongoDB + Mongoose, Zod validation
-- **Auth:** 15-minute JWT access token + refresh token in an httpOnly, SameSite cookie; bcrypt (cost 12)
-- **Images:** Cloudinary signed uploads (local disk fallback in development)
+- **API:** [Hono](https://hono.dev) REST API under `/api/v1`, running as a **Cloudflare Pages Function** on the same domain as the site (and on Node for local development and tests). Zod validation.
+- **Database:** **Supabase Postgres** via `postgres.js` (geo search with `earthdistance`, full-text search with `tsvector`). Row Level Security is on with no policies, so Supabase's public REST API exposes nothing; only the API can read or write.
+- **Auth:** passwords in **Supabase Auth**, called by the API with the service role key. The API issues its own 15-minute access token and a refresh token in an httpOnly, SameSite cookie. Locally a built-in bcrypt provider is used instead.
+- **Images:** **Supabase Storage** (public bucket `listing-images`). The API hands out signed upload URLs scoped to the owner's folder; the browser uploads straight to Supabase. Local disk fallback in development.
 - **Shared:** `shared/` holds the rent-estimate function, WhatsApp message builder, constants and formatters used by both client and server
 
 ```
-client/   React app (seeker site, owner dashboard, admin panel)
-server/   Express API, Mongoose models, seed scripts, API tests
-shared/   Pure functions shared by client and server, with unit tests
+client/              React app (seeker site, owner dashboard, admin panel)
+functions/api/       Cloudflare Pages Function that runs the API
+server/              API source (Hono), auth/storage providers, scripts, API tests
+supabase/migrations/ Database schema, the public-visibility view, storage bucket
+shared/              Pure functions shared by client and server, with unit tests
 ```
 
 ## Local setup
 
-Requirements: **Node.js 20+** and **MongoDB 6+** (local, Docker, or a free MongoDB Atlas cluster).
+Requirements: **Node.js 20+** and a Postgres database. The easiest is a free **Supabase** project (the same one you deploy with); a local Postgres 15+ also works.
 
 ```bash
 npm install                      # installs all three workspaces
-cp .env.example server/.env      # then edit server/.env
+cp .env.example server/.env      # then fill in DATABASE_URL (and the Supabase keys if you use Supabase)
+npm run db:migrate               # creates the tables, the visibility view and the storage bucket
 npm run seed:admin               # creates the first admin from ADMIN_EMAIL / ADMIN_PASSWORD
 npm run seed:sample              # optional: demo owners, PGs (incl. Sunrise Boys PG) and a seeker
 npm run dev:server               # API on http://localhost:4000
 npm run dev:client               # site on http://localhost:5173 (proxies /api to the server)
 ```
 
-**No MongoDB installed?** `npm run demo` starts the API with an in-memory MongoDB and sample data (admin `admin@roomdekho.test` / `Admin12345`), then run `npm run dev:client`. Data resets on restart.
+Local Postgres with Docker: `docker run -d -p 5432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust --name roomdekho-pg postgres:16`, then `DATABASE_URL=postgres://postgres@localhost:5432/postgres`.
 
-Quick MongoDB with Docker: `docker run -d -p 27017:27017 --name roomdekho-mongo mongo:7`
+With `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` set, local development also uses Supabase Auth and Storage. Without them it uses the built-in bcrypt provider and stores photos in `server/uploads`.
 
 ### Demo accounts (after `npm run seed:sample`)
 
@@ -61,16 +65,14 @@ All variables are documented in [`.env.example`](.env.example). The important on
 
 | Variable | Purpose |
 |---|---|
-| `MONGODB_URI` | MongoDB connection string |
+| `DATABASE_URL` | Supabase **transaction pooler** connection string (port 6543) |
+| `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` | Supabase project URL and service role key (server only, never in the client) |
 | `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET` | Long random secrets (required in production) |
-| `CLIENT_URL` / `CORS_ORIGINS` | Allowed front-end origins (strict CORS allowlist) |
-| `PUBLIC_SERVER_URL` | Public URL of the API, used for local-upload URLs |
+| `SITE_URL` / `CORS_ORIGINS` | The site's URL and any extra allowed origins |
 | `COOKIE_SECURE`, `COOKIE_SAMESITE` | Refresh cookie flags (`Secure` is on by default in production) |
-| `CLOUDINARY_*` | Cloudinary credentials. If blank, uploads go to `server/uploads` (dev only) |
+| `AUTH_PROVIDER`, `STORAGE_PROVIDER` | `supabase` or `local`; chosen automatically from the Supabase keys |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `ADMIN_NAME` | First admin for `npm run seed:admin` |
-| `SEED_ADMIN_ON_START` | `true` creates the first admin at boot if missing (for hosts without a shell) |
 | `NOMINATIM_USER_AGENT` | Identifies your app to OpenStreetMap's geocoder |
-| `TRUST_PROXY` | `1` behind a load balancer so rate limits see real client IPs |
 
 ## Tests
 
@@ -79,21 +81,30 @@ npm test
 ```
 
 - `shared/test`: rent estimate (every duration, extras, deposit), WhatsApp message (exact template), link encoding, booking validation, phone normalisation, Indian money format.
-- `server/test`: auth (register, login, refresh, logout, suspended users, admin login), role access (owner isolation returns 404, admin-only routes, approval gate), the public visibility rule (list, featured, detail, inquiries, reports), search filters and sorting, inquiries never changing availability, admin moderation and the activity log.
+- `server/test`: auth (register, login, refresh, logout, suspended users, admin login), role access (owner isolation returns 404, admin-only routes, approval gate), the public visibility rule (list, featured, detail, inquiries, reports), search filters, sorting and distance, inquiries never changing availability, admin moderation and the activity log, Supabase Auth and Storage providers (with mocked Supabase responses), favourites.
 
-Server tests start an in-memory MongoDB via `mongodb-memory-server` (downloads a MongoDB binary on first run). To use an existing MongoDB instead: `MONGODB_TEST_URI=mongodb://127.0.0.1:27017 npm test`.
+Server tests need a Postgres server. Each run creates and drops its own database. Set `TEST_DATABASE_URL` to a server you can create databases on (default `postgres://postgres@localhost:5432/postgres`). Do not point it at your production Supabase database.
 
-## Deployment
+## Deployment (Supabase + Cloudflare Pages)
 
-The simplest setup is **one web service** that runs the API and serves the built client (`server` serves `client/dist` when `NODE_ENV=production`).
+Everything runs on free tiers: Supabase for the database, auth and photos, Cloudflare Pages for the site and the API.
 
-1. Create a free **MongoDB Atlas** cluster, a database user, and allow access from your host. Copy the connection string.
-2. Create a **Cloudinary** account and copy the cloud name, API key and secret.
-3. On **Render** (a `render.yaml` blueprint is included): New → Blueprint → pick this repo. Fill in `MONGODB_URI`, `PUBLIC_SERVER_URL` and `CLIENT_URL` (both your Render URL, e.g. `https://roomdekho.onrender.com`), the Cloudinary keys, and `ADMIN_EMAIL` / `ADMIN_PASSWORD`. The first admin is created at start-up.
-   - Build: `npm ci --include=dev && npm run build` · Start: `node server/src/index.js` · Health check: `/api/v1/health`
-4. Open the site, log in at `/admin/login`, and optionally run `npm run seed:sample` once against the production database from your machine for demo content.
+**1. Supabase**
+1. Create a project at [supabase.com](https://supabase.com) (region: Mumbai, `ap-south-1`, is closest to Indian users).
+2. **SQL Editor:** paste and run `supabase/migrations/0001_schema.sql`, then `0002_storage.sql`. (Or from your computer: put the connection string in `server/.env` and run `npm run db:migrate`.)
+3. **Authentication → Sign In / Providers → Email:** keep Email enabled. The API creates users already confirmed, so no confirmation emails are sent.
+4. Copy, from **Project Settings → API**: the Project URL and the `service_role` key. From **Connect**: the *Transaction pooler* connection string (port 6543), with your database password filled in.
 
-Other hosts (Railway, Fly.io, a VPS) work the same way. To host the client separately (e.g. Vercel), build it with `VITE_API_URL=https://your-api`, add that origin to `CORS_ORIGINS`, and set `COOKIE_SAMESITE=none` with `COOKIE_SECURE=true`.
+**2. First admin.** On your computer, with `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `ADMIN_EMAIL` and `ADMIN_PASSWORD` in `server/.env`: `npm run seed:admin` (and optionally `npm run seed:sample` for demo listings).
+
+**3. Cloudflare Pages**
+1. Cloudflare dashboard → **Workers & Pages → Create → Pages → Connect to Git**, pick this repository.
+2. Build settings: framework preset *None*, build command `npm run build`, output directory `client/dist`. (These are also in `wrangler.toml`.)
+3. **Settings → Variables and Secrets** (Production), add as *Secret*: `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`. Add as text: `SITE_URL` (e.g. `https://roomdekho.pages.dev`), `NOMINATIM_USER_AGENT`. `NODE_ENV`, the provider choice and the bucket name come from `wrangler.toml`.
+4. Deploy. The site and the API (`/api/v1/health`) are served from the same domain, so no CORS or cross-site cookie setup is needed. Each push to the production branch redeploys.
+5. Optional: add your own domain under **Custom domains** and update `SITE_URL`.
+
+Security headers for the site are in `client/public/_headers`; unknown paths fall back to the React app.
 
 ## API overview
 
@@ -102,13 +113,13 @@ All routes are under `/api/v1`. Errors always look like `{ "error": { "code", "m
 - **Auth:** `POST /auth/register`, `POST /auth/register-owner`, `POST /auth/login`, `POST /auth/refresh`, `POST /auth/logout`, `GET|PATCH /auth/me`, `POST /auth/change-password`, `POST /admin/auth/login`
 - **Public:** `GET /properties` (q, city, locality, lat, lng, radiusKm, minRent, maxRent, roomCategory[], gender, amenities[], duration, sort, page, limit), `GET /properties/featured?type=recent|popular`, `GET /properties/suggestions?q=`, `GET /properties/:slug`, `POST /inquiries`, `POST /reports`, `GET /geocode?q=`
 - **Seeker:** `GET /me/favorites`, `POST|DELETE /me/favorites/:propertyId`, `GET /me/inquiries`
-- **Owner:** `GET|PATCH /owner/profile`, `GET /owner/overview`, `GET|POST /owner/properties`, `GET|PATCH|DELETE /owner/properties/:id`, `POST /owner/properties/:id/submit`, `PATCH /owner/properties/:id/publish`, `POST /owner/properties/:id/rooms`, `PATCH|DELETE /owner/rooms/:roomId`, `PATCH /owner/rooms/:roomId/availability`, `POST /owner/uploads/signature`, `POST /owner/uploads/local` (dev), `GET /owner/inquiries`, `PATCH /owner/inquiries/:id`
+- **Owner:** `GET|PATCH /owner/profile`, `GET /owner/overview`, `GET|POST /owner/properties`, `GET|PATCH|DELETE /owner/properties/:id`, `POST /owner/properties/:id/submit`, `PATCH /owner/properties/:id/publish`, `POST /owner/properties/:id/rooms`, `PATCH|DELETE /owner/rooms/:roomId`, `PATCH /owner/rooms/:roomId/availability`, `POST /owner/uploads/signature` (Supabase signed upload URL), `POST /owner/uploads/local` (dev), `GET /owner/inquiries`, `PATCH /owner/inquiries/:id`
 - **Admin:** `GET /admin/stats`, `GET /admin/owners`, `PATCH /admin/owners/:id/verify`, `GET /admin/properties`, `GET /admin/properties/:id`, `PATCH /admin/properties/:id/verify`, `PATCH /admin/properties/:id/remove`, `GET /admin/users`, `PATCH /admin/users/:id/status`, `POST /admin/admins`, `GET /admin/reports`, `PATCH /admin/reports/:id`, `GET /admin/activity`
 
 ## Key rules (enforced on the server)
 
-- **Public visibility** lives in one helper, `server/src/services/visibility.js`: a property is public only if it is approved, published, not removed, and its owner is active and approved. Hidden listings return 404, including by direct link.
-- **Owner isolation:** every owner query is scoped by `ownerId`; another owner's resources return 404.
+- **Public visibility** lives in one database view, `public_properties` (`supabase/migrations/0001_schema.sql`), and every public read goes through it: a property is public only if it is approved, published, not removed, and its owner is active and approved. Hidden listings return 404, including by direct link.
+- **Owner isolation:** every owner query is scoped by `owner_id`; another owner's resources return 404.
 - **Approval gate:** pending or rejected owners can log in and edit their profile but cannot create, edit, publish or upload.
 - **Material edits** (name, description, address, location, photos) to an approved listing send it back to `pending`. Rent, deposit and availability edits do not.
 - **WhatsApp clicks never change availability.** Only the owner's availability endpoint does.

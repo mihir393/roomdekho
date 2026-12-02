@@ -4,12 +4,11 @@
  * Usage: npm run seed:sample   (add --reset to wipe sample data first)
  * Demo password for all sample accounts: SEED_DEMO_PASSWORD (default "Password123").
  */
-import bcrypt from 'bcryptjs';
-import { connectDB, disconnectDB } from '../src/config/db.js';
-import { env } from '../src/config/env.js';
-import { User, OwnerProfile, Property, RoomType, Inquiry, Report } from '../src/models/index.js';
+import { createAccount, getProvider } from '../src/auth/index.js';
+import { textArray } from '../src/lib/db.js';
 import { refreshPropertyRoomStats } from '../src/services/propertyStats.js';
 import { seedAdmin } from './seedAdmin.js';
+import { scriptContext, isMain } from './_env.js';
 
 const img = (n, kind) => ({ url: `/seed/pg${n}-${kind}.svg`, publicId: `seed/pg${n}-${kind}` });
 const gallery = (n) => [img(n, 'exterior'), img(n, 'common'), img(n, 'double'), img(n, 'single')];
@@ -98,70 +97,66 @@ const PENDING_PROPERTY = {
   rooms: [{ category: 'double', title: 'Double Sharing – AC', rent: 9000, deposit: 9000, min: 1, total: 8, avail: 8, amenities: ['ac'], img: 'double' }],
 };
 
-export async function seedSample({ reset = false } = {}) {
-  const pw = await bcrypt.hash(process.env.SEED_DEMO_PASSWORD || 'Password123', env.bcryptCost);
-  const emails = [...OWNERS.map((o) => o.email), 'seeker.demo@roomdekho.test'];
+const SEEKER = { name: 'Demo Seeker', email: 'seeker.demo@roomdekho.test', phone: '+919900011122' };
+const slugFor = (p) => `${p.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '')}-${p.address.locality.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+
+export async function seedSample(cfg, sql, { reset = false } = {}) {
+  const password = process.env.SEED_DEMO_PASSWORD || 'Password123';
+  const emails = [...OWNERS.map((o) => o.email), SEEKER.email];
   if (reset) {
-    const users = await User.find({ email: { $in: emails } }).select('_id').lean();
-    const ids = users.map((u) => u._id);
-    const props = await Property.find({ ownerId: { $in: ids } }).select('_id').lean();
-    await Promise.all([
-      RoomType.deleteMany({ propertyId: { $in: props.map((p) => p._id) } }),
-      Inquiry.deleteMany({ ownerId: { $in: ids } }),
-      Report.deleteMany({ propertyId: { $in: props.map((p) => p._id) } }),
-    ]);
-    await Property.deleteMany({ ownerId: { $in: ids } });
-    await OwnerProfile.deleteMany({ userId: { $in: ids } });
-    await User.deleteMany({ _id: { $in: ids } });
+    const users = await sql`select id from users where email in ${sql(emails)}`;
+    for (const u of users) await getProvider(cfg).deleteCredential(cfg, { userId: u.id });
+    await sql`delete from users where email in ${sql(emails)}`; // properties, rooms, inquiries cascade
   }
 
-  const admin = process.env.ADMIN_EMAIL && process.env.ADMIN_PASSWORD ? (await seedAdmin()).user : null;
+  const admin = process.env.ADMIN_EMAIL && process.env.ADMIN_PASSWORD ? (await seedAdmin(cfg, sql)).user : null;
 
   const ownerUsers = [];
   for (const o of OWNERS) {
-    let user = await User.findOne({ email: o.email });
+    let [user] = await sql`select * from users where email = ${o.email}`;
     if (!user) {
-      user = await User.create({ name: o.name, email: o.email, phone: o.phone, passwordHash: pw, role: 'owner' });
-      await OwnerProfile.create({
-        userId: user._id, whatsappNumber: o.whatsapp, verificationStatus: o.status,
-        ...(o.status === 'approved' && { reviewedAt: new Date(), reviewedBy: admin?._id }),
-      });
+      user = await createAccount(cfg, sql, { name: o.name, email: o.email, phone: o.phone, password, role: 'owner', whatsappNumber: o.whatsapp });
+      if (o.status === 'approved') {
+        await sql`update owner_profiles set verification_status = 'approved', reviewed_at = now(), reviewed_by = ${admin?.id ?? null} where user_id = ${user.id}`;
+      }
     }
     ownerUsers.push(user);
   }
-  if (!(await User.exists({ email: 'seeker.demo@roomdekho.test' }))) {
-    await User.create({ name: 'Demo Seeker', email: 'seeker.demo@roomdekho.test', phone: '+919900011122', passwordHash: pw, role: 'seeker' });
-  }
+  const [seeker] = await sql`select 1 from users where email = ${SEEKER.email}`;
+  if (!seeker) await createAccount(cfg, sql, { ...SEEKER, password, role: 'seeker' });
 
   const created = [];
   const all = [...PROPERTIES.map((p) => ({ ...p, approved: true })), { ...PENDING_PROPERTY, approved: false }];
   for (const [i, p] of all.entries()) {
-    const slug = p.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') + `-${p.address.locality.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
-    if (await Property.exists({ slug })) continue;
-    const property = await Property.create({
-      ownerId: ownerUsers[p.owner]._id, name: p.name, slug, description: p.description, address: p.address,
-      location: { type: 'Point', coordinates: [p.lng, p.lat] }, genderPreference: p.gender,
-      amenities: p.amenities, houseRules: p.rules, additionalCharges: p.charges, images: gallery(p.n),
-      isPublished: p.approved, verificationStatus: p.approved ? 'approved' : 'pending', submittedAt: new Date(),
-      viewCount: p.approved ? 40 - i * 6 : 0,
-      createdAt: new Date(Date.now() - (all.length - i) * 2 * 24 * 60 * 60 * 1000),
-    });
+    const slug = slugFor(p);
+    if ((await sql`select 1 from properties where slug = ${slug}`).length) continue;
+    const createdAt = new Date(Date.now() - (all.length - i) * 2 * 24 * 60 * 60 * 1000);
+    const [property] = await sql`
+      insert into properties (owner_id, name, slug, description, address_line1, locality, city, state, pincode, lat, lng,
+        gender_preference, amenities, house_rules, additional_charges, images, is_published, verification_status,
+        submitted_at, view_count, created_at)
+      values (${ownerUsers[p.owner].id}, ${p.name}, ${slug}, ${p.description}, ${p.address.line1}, ${p.address.locality},
+        ${p.address.city}, ${p.address.state}, ${p.address.pincode}, ${p.lat}, ${p.lng}, ${p.gender},
+        ${textArray(sql, p.amenities)}, ${textArray(sql, p.rules)}, ${sql.json(p.charges)}, ${sql.json(gallery(p.n))},
+        ${p.approved}, ${p.approved ? 'approved' : 'pending'}, now(), ${p.approved ? 40 - i * 6 : 0}, ${createdAt})
+      returning id`;
     for (const r of p.rooms) {
-      await RoomType.create({
-        propertyId: property._id, category: r.category, title: r.title, rentPerMonth: r.rent, securityDeposit: r.deposit,
-        minDurationMonths: r.min, totalBeds: r.total, availableBeds: r.avail, amenities: r.amenities, images: [img(p.n, r.img)],
-      });
+      await sql`
+        insert into room_types (property_id, category, title, rent_per_month, security_deposit, min_duration_months,
+          total_beds, available_beds, amenities, images)
+        values (${property.id}, ${r.category}, ${r.title}, ${r.rent}, ${r.deposit}, ${r.min}, ${r.total}, ${r.avail},
+          ${textArray(sql, r.amenities)}, ${sql.json([img(p.n, r.img)])})`;
     }
-    await refreshPropertyRoomStats(property._id);
-    created.push(property.name);
+    await refreshPropertyRoomStats(sql, property.id);
+    created.push(p.name);
   }
   return { created };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isMain(import.meta.url)) {
+  const { cfg, sql } = scriptContext();
   try {
-    await connectDB();
-    const { created } = await seedSample({ reset: process.argv.includes('--reset') });
+    const { created } = await seedSample(cfg, sql, { reset: process.argv.includes('--reset') });
     console.log(created.length ? `Seeded: ${created.join(', ')}` : 'Sample data already present');
     console.log('Demo logins (password from SEED_DEMO_PASSWORD, default Password123):');
     console.log('  owner.rakesh@roomdekho.test (approved owner), owner.amit@roomdekho.test (pending owner), seeker.demo@roomdekho.test');
@@ -169,6 +164,6 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     console.error(err);
     process.exitCode = 1;
   } finally {
-    await disconnectDB();
+    await sql.end();
   }
 }

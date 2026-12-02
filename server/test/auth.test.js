@@ -1,7 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
-import { startDb, stopDb, clearDb, api, makeUser, login, auth } from './helpers.js';
-import { User, OwnerProfile } from '../src/models/index.js';
-import { seedAdmin } from '../scripts/seedAdmin.js';
+import { startDb, stopDb, clearDb, api, agent as makeAgent, makeUser, login, auth, sql, seedAdmin } from './helpers.js';
 
 beforeAll(startDb);
 afterAll(stopDb);
@@ -37,9 +35,9 @@ describe('auth', () => {
     });
     expect(res.status).toBe(201);
     expect(res.body.user.ownerProfile.verificationStatus).toBe('pending');
-    const profile = await OwnerProfile.findOne({ userId: res.body.user._id });
-    expect(profile.whatsappNumber).toBe('+919876543211');
-    const user = await User.findById(res.body.user._id);
+    const [profile] = await sql`select * from owner_profiles where user_id = ${res.body.user._id}`;
+    expect(profile.whatsapp_number).toBe('+919876543211');
+    const [user] = await sql`select * from users where id = ${res.body.user._id}`;
     expect(user.phone).toBe('+919876543210');
   });
 
@@ -52,7 +50,7 @@ describe('auth', () => {
 
   it('logs in, returns /me, refreshes via cookie and logs out', async () => {
     const { email } = await makeUser('seeker');
-    const agent = (await import('supertest')).default.agent((await import('./helpers.js')).app);
+    const agent = makeAgent();
     const login1 = await agent.post('/api/v1/auth/login').send({ email, password: 'Password123' });
     expect(login1.status).toBe(200);
     const me = await agent.get('/api/v1/auth/me').set(auth(login1.body.accessToken));
@@ -75,7 +73,7 @@ describe('auth', () => {
   it('blocks suspended users at login and rejects their existing tokens', async () => {
     const { user, email } = await makeUser('seeker');
     const token = await login(email);
-    await User.updateOne({ _id: user._id }, { status: 'suspended' });
+    await sql`update users set status = 'suspended' where id = ${user.id}`;
     const me = await api().get('/api/v1/auth/me').set(auth(token));
     expect(me.status).toBe(403);
     const res = await api().post('/api/v1/auth/login').send({ email, password: 'Password123' });

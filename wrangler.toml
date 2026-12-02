@@ -1,0 +1,14 @@
+# Cloudflare Pages project for RoomDekho: the React site (client/dist) plus the API (functions/api).
+# Secrets (DATABASE_URL, JWT_*, SUPABASE_SERVICE_ROLE_KEY) are set in the Cloudflare dashboard or with
+# `npx wrangler pages secret put NAME`, never in this file.
+name = "roomdekho"
+pages_build_output_dir = "client/dist"
+compatibility_date = "2025-09-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+NODE_ENV = "production"
+AUTH_PROVIDER = "supabase"
+STORAGE_PROVIDER = "supabase"
+STORAGE_BUCKET = "listing-images"
+COOKIE_SAMESITE = "Lax"

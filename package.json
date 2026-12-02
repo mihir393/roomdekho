@@ -1,7 +1,7 @@
 {
   "name": "roomdekho",
   "private": true,
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "RoomDekho: Room Rental Marketplace",
   "workspaces": [
     "shared",
@@ -13,11 +13,10 @@
     "dev:server": "npm run dev -w server",
     "dev:client": "npm run dev -w client",
     "build": "npm run build -w client",
-    "start": "node server/src/index.js",
     "test": "npm test -w shared && npm test -w server",
     "seed:admin": "npm run seed:admin -w server",
     "seed:sample": "npm run seed:sample -w server",
-    "demo": "npm run demo -w server"
+    "db:migrate": "npm run db:migrate -w server"
   },
   "engines": {
     "node": ">=20"
