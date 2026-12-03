@@ -5,17 +5,25 @@ let shared;
 
 /**
  * Splits a postgres:// URL into parts without URL parsing, so a password with symbols
- * (# / ? @ % and so on, encoded or not) still works. Also trims stray whitespace, quotes
- * and a pasted "DATABASE_URL=" prefix. Returns null for other forms (e.g. ?host= sockets).
+ * (# / ? @ % and so on, encoded or not) still works. Ignores whitespace, quotes and any text
+ * pasted before "postgresql://". Returns null for other forms (e.g. ?host= sockets).
  */
 export function parseDbUrl(raw) {
-  const s = String(raw || '').trim().replace(/^DATABASE_URL\s*=\s*/, '').replace(/^["']|["']$/g, '').trim();
-  if (/\?host=/.test(s)) return null;
-  const m = s.match(/^postgres(?:ql)?:\/\/([^:@/]+)(?::(.*))?@([^@/:?\s]+)(?::(\d+))?\/([^?\s]*)/);
+  const str = String(raw || '').replace(/[\s\u200b-\u200d\ufeff]+/g, '');
+  if (/\?host=/.test(str)) return null;
+  const at = str.search(/postgres(?:ql)?:\/\//);
+  const s = at >= 0 ? str.slice(at).replace(/["']+$/, '') : str;
+  const m = s.match(/^postgres(?:ql)?:\/\/([^:@/]+)(?::(.*))?@([^@/:?]+)(?::(\d+))?(?:\/([^?]*))?/);
   if (!m) return null;
   let password = m[2] || '';
   try { password = decodeURIComponent(password); } catch { /* keep as typed */ }
   return { user: decodeURIComponent(m[1]), password, host: m[3], port: Number(m[4] || 5432), database: m[5] || 'postgres' };
+}
+
+/** A safe description of a DATABASE_URL for logs: its start and shape, never the password. */
+export function describeDbUrl(raw) {
+  const str = String(raw || '');
+  return { length: str.length, start: str.trim().slice(0, 14), atSigns: (str.match(/@/g) || []).length, hasPostgres: /postgres(ql)?:\/\//.test(str), hasSpace: /\s/.test(str.trim()) };
 }
 
 /**
@@ -34,6 +42,7 @@ export function createSql(cfg) {
     ssl: /localhost|127\.0\.0\.1|host=\/|@\/|%2Ftmp/.test(cfg.databaseUrl) ? false : 'require',
   };
   const parts = parseDbUrl(cfg.databaseUrl);
+  if (!parts && !/localhost|127\.0\.0\.1|host=/.test(cfg.databaseUrl)) console.error('DATABASE_URL could not be read', describeDbUrl(cfg.databaseUrl));
   return parts ? postgres({ ...parts, ...opts }) : postgres(cfg.databaseUrl, opts);
 }
 
