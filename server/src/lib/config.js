@@ -12,7 +12,9 @@ export function loadConfig(source) {
     nodeEnv,
     isProd: nodeEnv === 'production',
     isTest: nodeEnv === 'test',
-    databaseUrl: e.DATABASE_URL || 'postgres://postgres@localhost:5432/roomdekho',
+    // On Cloudflare the database goes through Hyperdrive (binding HYPERDRIVE) when it is set up.
+    databaseUrl: e.HYPERDRIVE?.connectionString || e.DATABASE_URL || 'postgres://postgres@localhost:5432/roomdekho',
+    viaHyperdrive: Boolean(e.HYPERDRIVE?.connectionString),
     siteUrl: (e.SITE_URL || e.PUBLIC_SERVER_URL || 'http://localhost:5173').replace(/\/$/, ''),
     corsOrigins: (e.CORS_ORIGINS || e.SITE_URL || 'http://localhost:5173').split(',').map((s) => s.trim()).filter(Boolean),
     jwtAccessSecret: e.JWT_ACCESS_SECRET || 'dev-access-secret-change-me',
@@ -38,7 +40,7 @@ export function loadConfig(source) {
   if (cfg.isProd && (cfg.jwtAccessSecret.startsWith('dev-') || cfg.jwtRefreshSecret.startsWith('dev-'))) {
     throw new Error('JWT_ACCESS_SECRET and JWT_REFRESH_SECRET must be set in production');
   }
-  if (cfg.isProd && !e.DATABASE_URL) throw new Error('DATABASE_URL must be set in production');
+  if (cfg.isProd && !cfg.viaHyperdrive && !e.DATABASE_URL) throw new Error('DATABASE_URL must be set in production');
   if (typeof e === 'object') cache.set(e, cfg);
   return cfg;
 }
