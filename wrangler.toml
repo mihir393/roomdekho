@@ -14,3 +14,8 @@ STORAGE_BUCKET = "listing-images"
 COOKIE_SAMESITE = "Lax"
 SUPABASE_URL = "https://ixqhgwivvhuafgwexmoy.supabase.co"
 SITE_URL = "https://roomdekho.pages.dev"
+
+# Database connection through Cloudflare Hyperdrive (config "roomdekho-db"); it holds the Supabase connection string.
+[[hyperdrive]]
+binding = "HYPERDRIVE"
+id = "3118b86dfd4c492c8a199a089f2ade9b"
