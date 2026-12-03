@@ -39,7 +39,8 @@ export function createSql(cfg) {
     connect_timeout: 10,
     transform: { undefined: null },
     onnotice: () => {},
-    ssl: /localhost|127\.0\.0\.1|host=\/|@\/|%2Ftmp/.test(cfg.databaseUrl) ? false : 'require',
+    // Hyperdrive makes the TLS connection to Supabase itself; the Worker talks to Hyperdrive inside Cloudflare.
+    ssl: cfg.viaHyperdrive || /localhost|127\.0\.0\.1|host=\/|@\/|%2Ftmp/.test(cfg.databaseUrl) ? false : 'require',
   };
   const parts = parseDbUrl(cfg.databaseUrl);
   if (!parts && !/localhost|127\.0\.0\.1|host=/.test(cfg.databaseUrl)) console.error('DATABASE_URL could not be read', describeDbUrl(cfg.databaseUrl));
