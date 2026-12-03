@@ -6,6 +6,7 @@ import { ZodError } from 'zod';
 import { AppError } from './lib/errors.js';
 import { zodToFields } from './lib/validate.js';
 import { loadConfig } from './lib/config.js';
+import { createSql, parseDbUrl, describeDbUrl } from './lib/db.js';
 import { context } from './middleware/core.js';
 import authRoutes from './routes/auth.js';
 import publicRoutes from './routes/public.js';
@@ -60,6 +61,23 @@ export function createApp(options = {}) {
   });
 
   app.get('/api/v1/health', (c) => c.json({ ok: true }));
+
+  // Temporary database check: shows the shape of DATABASE_URL (never the password) and the connection error, if any.
+  app.get('/api/v1/health/db', async (c) => {
+    const raw = (c.env && c.env.DATABASE_URL) || (typeof process !== 'undefined' ? process.env.DATABASE_URL : '') || '';
+    const p = parseDbUrl(raw);
+    const shape = { ...describeDbUrl(raw), parsed: p ? { user: p.user, host: p.host, port: p.port, database: p.database, passwordLength: p.password.length, passwordHasSymbols: /[^A-Za-z0-9]/.test(p.password) } : null };
+    let sql;
+    try {
+      sql = createSql({ databaseUrl: raw });
+      const [row] = await sql`select 1 as ok`;
+      return c.json({ ok: true, shape, db: row });
+    } catch (err) {
+      return c.json({ ok: false, shape, error: { name: err?.name, code: err?.code, message: String(err?.message || err).replace(p?.password || '\u0000', '***') } });
+    } finally {
+      if (sql) { const done = sql.end({ timeout: 1 }).catch(() => {}); try { c.executionCtx.waitUntil(done); } catch { /* Node */ } }
+    }
+  });
 
   const api = new Hono();
   api.use('*', context);
