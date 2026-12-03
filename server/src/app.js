@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import postgres from 'postgres';
 import { cors } from 'hono/cors';
 import { secureHeaders } from 'hono/secure-headers';
 import { bodyLimit } from 'hono/body-limit';
@@ -69,9 +70,12 @@ export function createApp(options = {}) {
     const shape = { ...describeDbUrl(raw), parsed: p ? { user: p.user, host: p.host, port: p.port, database: p.database, passwordLength: p.password.length, passwordHasSymbols: /[^A-Za-z0-9]/.test(p.password) } : null };
     let sql;
     try {
-      sql = createSql({ databaseUrl: raw });
-      const [row] = await sql`select 1 as ok`;
-      return c.json({ ok: true, shape, db: row });
+      const mode = c.req.query('ssl') || 'require';
+      const port = Number(c.req.query('port')) || p?.port;
+      sql = mode === 'default' ? createSql({ databaseUrl: raw }) : postgres({ ...p, port, max: 1, prepare: false, idle_timeout: 0, connect_timeout: 8, max_lifetime: null,
+        ssl: mode === 'off' ? false : 'require', ...(mode === 'direct' && { sslnegotiation: 'direct' }) });
+      const [row] = await Promise.race([sql`select 1 as ok`, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out after 9s')), 9000))]);
+      return c.json({ ok: true, mode, port, shape, db: row });
     } catch (err) {
       return c.json({ ok: false, shape, error: { name: err?.name, code: err?.code, message: String(err?.message || err).replace(p?.password || '\u0000', '***') } });
     } finally {
